@@ -1,0 +1,14 @@
+.pio/
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+*.pyo
+*.o
+*.out
+*.elf
+*.bin
+*.swp
+tests/build/
+.DS_Store
+Thumbs.db
