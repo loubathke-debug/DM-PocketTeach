@@ -293,9 +293,13 @@ pio run -t upload --upload-port /dev/ttyACM0
 
 ## 后续计划 & 致谢
 
-- **Roadmap**：
-  - [ ] 上传手持示教器 3D 打印外壳与底座固定盒（`.step` / `.stl`）至 [`hardware/`](hardware/README.md)
-  - [ ] 补充实机界面截图与零重力/路点抓放演示 GIF
+- **Roadmap (v2.0 硬件产品化与体验打磨)**：
+  - [x] **M3 物理一致全量动力学前馈 (`C3_m3_full`)**：底座 ESP32 原生 6 轴递归牛顿-欧拉 (RNE) + 共享转子惯量 `Ia·ddq` + 双向负载相关摩擦 + J2/J3 `SettleMicroIntegrator` 破静摩擦回撤 + 动态 TCP 负载惯量 + 低空桌面自动抬臂
+  - [x] **Stack-chan 风格 `FACE` 表情页与 30 秒空闲全屏屏保**：实时联动机械臂状态（零重力/回放/超温/急停/离线），任意操作安全唤醒且 `2xK0` 急停始终直通
+  - [x] **插件转接底板（Carrier PCB）**：手持端与底座端双层免费打样载板已定型（外置 2 节 18650 5V/2A Type-C 电池包直插供电，零待机功耗）
+  - [x] **参数化 3D 打印外壳**：已上传手持端与底座盒全套 `.step` / `.stl` / `.glb` 及 Build123d 源码至 [`hardware/`](hardware/README.md)
+  - [ ] **自动息屏省电**：5 分钟无操作自动调暗 `PIN_TFT_BLK` PWM 背光，转动旋钮或按键瞬间唤醒
+  - [ ] 补充实机界面截图、外壳装配图与零重力/路点抓放演示 GIF
 - **致谢**：
   - 项目设计与示教交互理念致敬 [xiayip/reBot_Arm_HMI](https://github.com/xiayip/reBot_Arm_HMI)。
   - 彩屏图形渲染基于 [LovyanGFX](https://github.com/lovyan03/LovyanGFX)。

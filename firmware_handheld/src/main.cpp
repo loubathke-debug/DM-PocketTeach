@@ -15,6 +15,7 @@
 #include "espnow_packets.h"
 #include "kinematics_clik.h"
 #include "teach_types.h"
+#include "stackchan_avatar.hpp"
 
 // ============================================================
 // DM-PocketTeach v1.4 — 手持示教端 (ESP32-S3-DevKitC-1 N16R8)
@@ -123,8 +124,9 @@ constexpr uint8_t PAGE_JOG   = 2;
 constexpr uint8_t PAGE_CART  = 3;
 constexpr uint8_t PAGE_TEACH = 4;
 constexpr uint8_t PAGE_SCOPE = 5;
-constexpr uint8_t PAGE_SYS   = 6;
-constexpr uint8_t NUM_PAGES  = 7;
+constexpr uint8_t PAGE_FACE  = 6;
+constexpr uint8_t PAGE_SYS   = 7;
+constexpr uint8_t NUM_PAGES  = 8;
 
 constexpr size_t REC_BUF_CAP = 6000;
 struct TrajPoint {
@@ -225,10 +227,10 @@ static bool            g_grip_synced      = false;
 // 末端临时负载质量（双向同步底座 + NVS 持久）
 static uint16_t g_payload_g = 0;      // 0..500 g
 
-// Web Studio 配置镜像
+// Web Studio 配置镜像（默认对齐封板 M3 Frozen 精确 10 维重力基投影）
 static float   g_cfg_grav10[10] = {
-    -0.864101516f, -0.046634271f,  0.496457289f,  0.071392052f,  0.042514684f,
-    -0.003594197f, -0.023550297f,  0.002207720f,  0.008666136f,  0.176302632f
+    -0.845501f, -0.031013f,  0.511336f,  0.141781f,  0.014100f,
+     0.000861f, -0.004964f,  0.007345f,  0.000039f,  0.157143f
 };
 static float   g_cfg_coll_scale    = 1.0f;
 static float   g_cfg_fold_pose[6]  = {
@@ -323,6 +325,11 @@ static BtnEvent poll_button(DebouncedBtn& b, uint32_t now, bool enable_double, u
 static uint8_t  g_page             = PAGE_MON;
 static int      g_cursor           = 0;
 static bool     g_editing          = false;
+constexpr uint32_t IDLE_FACE_TIMEOUT_MS = 30000;  // 空闲 30 秒自动切全屏纯表情屏保
+static avatar::FaceOverride g_face_override  = avatar::FaceOverride::LIVE;
+static avatar::GazeMode     g_gaze_mode      = avatar::GazeMode::AUTO;
+static bool                 g_face_screensaver = false;
+static uint32_t             g_last_input_ms  = 0;
 static int32_t  g_enc_prev         = 0;
 static uint32_t g_last_cmd_tx_ms   = 0;
 static uint32_t g_last_jog_step_ms = 0;
@@ -387,6 +394,11 @@ struct UiSnapshot {
     uint8_t         scope_joint;
     ScopeChan       scope_chan;
     bool            scope_freeze;
+
+    // FACE (Stack-chan 表情页 & 30s 空闲全屏屏保) 状态镜像
+    avatar::FaceOverride face_override;
+    avatar::GazeMode     gaze_mode;
+    bool                 face_screensaver;
 };
 
 static portMUX_TYPE g_ui_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -449,6 +461,10 @@ static void publish_ui_snapshot(uint32_t now) {
     snap.scope_joint      = g_scope_joint;
     snap.scope_chan       = g_scope_chan;
     snap.scope_freeze     = g_scope_freeze;
+
+    snap.face_override    = g_face_override;
+    snap.gaze_mode        = g_gaze_mode;
+    snap.face_screensaver = g_face_screensaver;
 
     portENTER_CRITICAL(&g_ui_mux);
     g_ui_shared = snap;
@@ -879,10 +895,18 @@ static void step_safe_replay(uint32_t now) {
         float s  = min_jerk_s(u);
         float ds = min_jerk_ds(u, approach_dur);
 
+        float max_dq = 0.0f;
         for (int i = 0; i < NUM_ARM_JOINTS; ++i) {
             float dq = g_rec_buf[start_i].q[i] - g_play_q0[i];
+            if (fabsf(dq) > max_dq) max_dq = fabsf(dq);
             g_q_jog[i] = g_play_q0[i] + dq * s;
             g_v_jog[i] = dq * ds;
+        }
+        // 低空桌面安全自动抬臂封装（对齐 m3_fast_feedforward.py: build_safe_lifted_waypoints）
+        if (g_play_q0[1] > 1.80f && g_rec_buf[start_i].q[1] > 1.80f && max_dq > 0.15f) {
+            float lift = std::min(0.26f, std::max(0.0f, std::min(g_play_q0[1], g_rec_buf[start_i].q[1]) - 0.60f));
+            g_q_jog[1] -= lift * 4.0f * s * (1.0f - s);
+            g_v_jog[1] -= lift * 4.0f * (1.0f - 2.0f * s) * ds;
         }
         kin::clamp_model_joints(g_q_jog, 0.02f);
         g_grip_target = constrain(g_rec_buf[start_i].q[6], 0.0f, GRIPPER_MAX_OPEN_RAD);
@@ -994,10 +1018,18 @@ static void step_safe_replay(uint32_t now) {
             }
         } else {
             kin::scurve_zvd_eval(el_s, g_wpt_seg_dur_s, s, ds);
+            float max_dq = 0.0f;
             for (int i = 0; i < NUM_ARM_JOINTS; ++i) {
                 float dq = dst.q[i] - g_play_q0[i];
+                if (fabsf(dq) > max_dq) max_dq = fabsf(dq);
                 q_cand[i]  = g_play_q0[i] + dq * s;
                 g_v_jog[i] = dq * ds;
+            }
+            // 低空桌面安全自动抬臂封装（J2 > 1.80 rad 且跨距 > 0.15 rad 时中段抬升 ~15°）
+            if (g_play_q0[1] > 1.80f && dst.q[1] > 1.80f && max_dq > 0.15f) {
+                float lift = std::min(0.26f, std::max(0.0f, std::min(g_play_q0[1], dst.q[1]) - 0.60f));
+                q_cand[1]  -= lift * 4.0f * s * (1.0f - s);
+                g_v_jog[1] -= lift * 4.0f * (1.0f - 2.0f * s) * ds;
             }
         }
         kin::clamp_model_joints(q_cand, 0.02f);
@@ -1070,7 +1102,7 @@ static void load_handheld_cfg_nvs() {
     g_imp_scale       = constrain(g_prefs.getFloat("imp_sc", 1.6f), 0.5f, 3.0f);
     g_cfg_auto_posvel = g_prefs.getBool("auto_pv", false);
     g_payload_g       = std::min<uint16_t>(MAX_PAYLOAD_GRAMS, g_prefs.getUShort("pay_g", 0));
-    if (g_prefs.isKey("grav10"))  g_prefs.getBytes("grav10", g_cfg_grav10, sizeof(g_cfg_grav10));
+    if (g_prefs.isKey("grav10_m3")) g_prefs.getBytes("grav10_m3", g_cfg_grav10, sizeof(g_cfg_grav10));
     if (g_prefs.isKey("fold6"))   g_prefs.getBytes("fold6", g_cfg_fold_pose, sizeof(g_cfg_fold_pose));
     bool dirty = g_prefs.getBool("cfg_dirty", false);
     g_prefs.end();
@@ -1235,7 +1267,7 @@ static void run_webap_mode() {
         g_prefs.putFloat("coll_sc", g_cfg_coll_scale);
         g_prefs.putBool("auto_pv", g_cfg_auto_posvel);
         g_prefs.putBytes("fold6", g_cfg_fold_pose, sizeof(g_cfg_fold_pose));
-        g_prefs.putBytes("grav10", g_cfg_grav10, sizeof(g_cfg_grav10));
+        g_prefs.putBytes("grav10_m3", g_cfg_grav10, sizeof(g_cfg_grav10));
         g_prefs.putBool("cfg_dirty", true);
         g_prefs.end();
 
@@ -1311,7 +1343,7 @@ static void run_webap_mode() {
 // ============================================================
 // 9. 精密工业仪表 UI 渲染引擎（Core 0 纯只读快照渲染，零数据竞争）
 // ============================================================
-static const char* PAGE_TAGS[NUM_PAGES] = {"MON", "CTRL", "JOG", "CART", "TEACH", "SCOPE", "SYS"};
+static const char* PAGE_TAGS[NUM_PAGES] = {"MON", "CTRL", "JOG", "CART", "TEACH", "SCOPE", "FACE", "SYS"};
 
 static const char* mode_label(uint8_t m) {
     switch (static_cast<BaseMode>(m)) {
@@ -2114,7 +2146,7 @@ static void draw_page_system(const UiSnapshot& s, const Theme& t) {
     canvas.drawRoundRect(8, 34, 304, 58, 6, t.border);
 
     canvas.setFont(&fonts::Font0);
-    canvas.setTextColor(t.accent); canvas.drawString("DIAGNOSTICS v1.4", 18, 40);
+    canvas.setTextColor(t.accent); canvas.drawString("DIAGNOSTICS v2.0 M3", 18, 40);
     canvas.setTextColor(t.muted);  canvas.drawRightString(s.my_mac_str, 302, 40);
     canvas.drawFastHLine(16, 51, 288, t.border);
 
@@ -2154,6 +2186,41 @@ static void draw_page_system(const UiSnapshot& s, const Theme& t) {
         canvas.setTextColor(sel ? t.accent : t.text);
         canvas.drawRightString(rights[i], 300, y + 5);
     }
+}
+
+static void draw_page_face(const UiSnapshot& s, const Theme& t, uint32_t now, bool fullscreen = false) {
+    float tau_max = 0.0f;
+    for (int i = 0; i < NUM_ARM_JOINTS; ++i) {
+        float a = fabsf(s.telem.tau_ext[i]);
+        if (a > tau_max) tau_max = a;
+    }
+    avatar::AvatarInput in{};
+    in.now_ms        = now;
+    in.link_online   = is_link_online_snap(s, now);
+    in.mode          = s.telem.mode;
+    in.safety_trip   = s.telem.safety_trip;
+    in.status_flags  = s.telem.status_flags;
+    in.temp_max_c    = s.telem.temp_max_c;
+    in.q_j1          = s.telem.q_model[0];
+    in.q_j5          = s.telem.q_model[4];
+    in.tau_max_abs   = tau_max;
+    in.is_recording  = s.is_recording;
+    in.is_playing    = (s.play_state != PlayState::IDLE);
+    in.face_override = s.face_override;
+    in.gaze_mode     = s.gaze_mode;
+
+    avatar::AvatarPalette pal{};
+    pal.bg         = t.bg;
+    pal.face_fg    = t.text;
+    pal.accent     = t.accent;
+    pal.ok         = t.ok;
+    pal.warn       = t.warn;
+    pal.err        = t.err;
+    pal.muted      = t.muted;
+    pal.cheek_soft = rgb565(244, 114, 146);
+    pal.sweat      = rgb565(56, 189, 248);
+
+    avatar::draw_avatar_page(canvas, in, pal, s.cursor, fullscreen);
 }
 
 static void update_rgb_led(const UiSnapshot& s, uint32_t now) {
@@ -2201,6 +2268,16 @@ static void ui_render_task(void* /*arg*/) {
 
         const Theme& t = theme_of(s_snap.theme_idx);
         canvas.fillScreen(t.bg);
+
+        if (s_snap.face_screensaver) {
+            // 空闲 30 秒全屏纯表情屏保（隐藏顶栏/底栏/操作胶囊）
+            draw_page_face(s_snap, t, now, true);
+            canvas.pushSprite(0, 0);
+            update_rgb_led(s_snap, now);
+            vTaskDelay(pdMS_TO_TICKS(66));
+            continue;
+        }
+
         draw_header(s_snap, t, now);
 
         const char* hint = "TURN:SEL   PUSH:OK   K0:PAGE   2xK0:ESTOP";
@@ -2230,6 +2307,10 @@ static void ui_render_task(void* /*arg*/) {
             case PAGE_SCOPE:
                 draw_page_scope(s_snap, t, s_tr_a, s_tr_b, s_tr_n);
                 hint = "TURN:SEL   PUSH:AXIS/CH/FREEZE   K0:PAGE";
+                break;
+            case PAGE_FACE:
+                draw_page_face(s_snap, t, now);
+                hint = "TURN:SEL   PUSH:FACE/GAZE   2xK0:ESTOP";
                 break;
             default:
                 draw_page_system(s_snap, t);
@@ -2284,7 +2365,8 @@ void setup() {
         register_peer(BROADCAST_MAC);
     }
 
-    publish_ui_snapshot(millis());
+    g_last_input_ms = millis();
+    publish_ui_snapshot(g_last_input_ms);
     xTaskCreatePinnedToCore(ui_render_task, "ui_task", 8192, nullptr, 1, nullptr, 0);
 }
 
@@ -2336,8 +2418,48 @@ void loop() {
     BtnEvent ev_push = poll_button(g_btn_push, now, false, 550);
     BtnEvent ev_k0   = poll_button(g_btn_k0, now, true, 750);
 
+    bool any_user_input = (delta != 0) || (ev_push != BtnEvent::NONE) || (ev_k0 != BtnEvent::NONE);
+    if (any_user_input) {
+        g_last_input_ms = now;
+    }
+
+    // 真实安全告警（急停/故障/超温）立即退出全屏屏保，绝不漏报！
+    bool safety_alert = (g_rx_telem.safety_trip != 0) ||
+                        (g_rx_telem.mode == static_cast<uint8_t>(BaseMode::SOFT_ESTOP)) ||
+                        ((g_rx_telem.status_flags & (TELEM_FLAG_TEMP_PAUSE | TELEM_FLAG_TEMP_WARN)) != 0);
+    if (g_face_screensaver && safety_alert) {
+        g_face_screensaver = false;
+        g_last_input_ms    = now;
+        ui_dirty           = true;
+    }
+
+    // 屏保唤醒规则：双击/长按 K0 仍直通真机急停；其余任意操作仅唤醒不误触发！
+    bool wake_consumed = false;
+    if (g_face_screensaver && any_user_input &&
+        ev_k0 != BtnEvent::DOUBLE && ev_k0 != BtnEvent::LONG) {
+        g_face_screensaver = false;
+        delta              = 0;
+        ev_push            = BtnEvent::NONE;
+        ev_k0              = BtnEvent::NONE;
+        wake_consumed      = true;
+        ui_dirty           = true;
+    }
+
+    // 空闲 30 秒且处于安全静止态时自动进入全屏纯表情屏保
+    bool can_screensaver = !g_is_recording &&
+                           (g_play_state == PlayState::IDLE) &&
+                           !g_editing &&
+                           !g_show_blackbox &&
+                           !safety_alert;
+    if (!g_face_screensaver && !wake_consumed && can_screensaver &&
+        (now - g_last_input_ms >= IDLE_FACE_TIMEOUT_MS)) {
+        g_face_screensaver = true;
+        ui_dirty           = true;
+    }
+
     // K0 双击或长按 -> 全局急停
     if (ev_k0 == BtnEvent::DOUBLE || ev_k0 == BtnEvent::LONG) {
+        g_face_screensaver = false;
         g_pending_flags |= CMD_FLAG_ESTOP;
         g_req_mode       = BaseMode::SOFT_ESTOP;
         g_play_state     = PlayState::IDLE;
@@ -2380,6 +2502,7 @@ void loop() {
                       : (g_page == PAGE_CART)  ? 6
                       : (g_page == PAGE_TEACH) ? 7
                       : (g_page == PAGE_SCOPE) ? 2
+                      : (g_page == PAGE_FACE)  ? 1
                                                : 3;
             g_cursor = constrain(g_cursor + static_cast<int>(delta), 0, max_c);
         } else {
@@ -2752,6 +2875,20 @@ void loop() {
             } else if (g_cursor == 2) {
                 g_scope_freeze = !g_scope_freeze;
                 show_toast(g_scope_freeze ? "SCOPE FROZEN" : "SCOPE LIVE", 900);
+            }
+        } else if (g_page == PAGE_FACE) {
+            if (g_cursor == 0) {
+                g_face_override = static_cast<avatar::FaceOverride>(
+                    (static_cast<uint8_t>(g_face_override) + 1) % 4);
+                char msg[24];
+                snprintf(msg, sizeof(msg), "FACE: %s", avatar::override_label(g_face_override));
+                show_toast(msg, 900);
+            } else {
+                g_gaze_mode = static_cast<avatar::GazeMode>(
+                    (static_cast<uint8_t>(g_gaze_mode) + 1) % 3);
+                char msg[24];
+                snprintf(msg, sizeof(msg), "GAZE: %s", avatar::gaze_label(g_gaze_mode));
+                show_toast(msg, 900);
             }
         } else if (g_page == PAGE_SYS) {
             if (g_cursor == 0) {

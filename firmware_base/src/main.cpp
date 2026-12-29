@@ -9,6 +9,7 @@
 #include "arm_config.h"
 #include "damiao_protocol.h"
 #include "gravity_model.h"
+#include "m3_dynamics.h"
 #include "motion_engine.h"
 #include "espnow_packets.h"
 #include "gripper_mit.hpp"
@@ -48,9 +49,10 @@ static bool           g_j4_branch_locked  = false;
 static float          g_tau_ext[NUM_ARM_JOINTS]      = {};
 static float          g_q_hold_raw[NUM_ARM_JOINTS]   = {};
 static float          g_v_hold_raw[NUM_ARM_JOINTS]   = {};
-static float          g_q_smooth_raw[NUM_ARM_JOINTS] = {};
-static float          g_v_smooth_raw[NUM_ARM_JOINTS] = {};
-static float          g_i_err_model[NUM_ARM_JOINTS]  = {};
+static float          g_q_smooth_raw[NUM_ARM_JOINTS]  = {};
+static float          g_v_smooth_raw[NUM_ARM_JOINTS]  = {};
+static float          g_ddq_des_model[NUM_ARM_JOINTS] = {};
+static m3::SettleMicroIntegrator g_settle_i;
 static float          g_drag_scale        = DEFAULT_TEACH_SCALE;
 static float          g_imp_scale         = 1.6f;
 static float          g_collision_scale   = 1.0f;
@@ -143,10 +145,11 @@ static void capture_hold_pose() {
         float qr = damiao::clamp_raw_target(static_cast<uint8_t>(i), g_telem[i].q_raw, wk);
         g_q_hold_raw[i]   = qr;
         g_v_hold_raw[i]   = 0.0f;
-        g_q_smooth_raw[i] = g_telem[i].q_raw;
-        g_v_smooth_raw[i] = 0.0f;
-        g_i_err_model[i]  = 0.0f;
+        g_q_smooth_raw[i]  = g_telem[i].q_raw;
+        g_v_smooth_raw[i]  = 0.0f;
+        g_ddq_des_model[i] = 0.0f;
     }
+    g_settle_i.reset();
     g_ramp_start_ms  = millis();
     g_track_streak   = 0;
 }
@@ -179,6 +182,7 @@ static void trigger_soft_estop(SafetyTrip trip, int fault_joint, const char* tag
     g_mode           = BaseMode::SOFT_ESTOP;
     g_preset_active  = false;
     g_seq_stage      = 0;
+    g_settle_i.reset();
     g_grip_ctrl.setCompliant();
     g_grip_last_req  = -1.0f;
     Serial.printf("[ESTOP:%s] code=%d joint=%d tmax=%uC j4_k=%d open=%.3f\n",
@@ -436,8 +440,8 @@ static void process_config_packet(const ConfigPacket& cfg) {
     g_prefs.begin("dm_base", false);
     if (cfg.update_mask & 0x01) {
         gravity::set_gravity_params(cfg.grav_params);
-        g_prefs.putBytes("grav10", cfg.grav_params, sizeof(float) * 10);
-        Serial.println("[CFG] Updated 10 gravity params & saved to NVS.");
+        g_prefs.putBytes("grav10_m3", cfg.grav_params, sizeof(float) * 10);
+        Serial.println("[CFG] Updated 10 gravity params (grav10_m3) & saved to NVS.");
     }
     if (cfg.update_mask & 0x02) {
         g_collision_scale = constrain(cfg.collision_scale, 0.3f, 3.0f);
@@ -510,14 +514,14 @@ static void send_soft_estop_frames(const float q_model[NUM_ARM_JOINTS],
 void setup() {
     Serial.begin(115200);
     delay(250);
-    Serial.println("\n=== DM-PocketTeach v1.4 Base Node (ESP32-WROOM-32, 120Hz Smooth FF) ===");
+    Serial.println("\n=== DM-PocketTeach v2.0 Base Node (ESP32-WROOM-32, 120Hz M3-C3 Full FF) ===");
 
     g_prefs.begin("dm_base", true);
-    if (g_prefs.isKey("grav10")) {
+    if (g_prefs.isKey("grav10_m3")) {
         float saved[10];
-        if (g_prefs.getBytes("grav10", saved, sizeof(saved)) == sizeof(saved)) {
+        if (g_prefs.getBytes("grav10_m3", saved, sizeof(saved)) == sizeof(saved)) {
             gravity::set_gravity_params(saved);
-            Serial.println("[NVS] Loaded custom gravity params.");
+            Serial.println("[NVS] Loaded custom M3 gravity params.");
         }
     }
     if (g_prefs.isKey("fold6")) {
@@ -769,11 +773,19 @@ void loop() {
             // 无条件稳定 120 Hz 临界阻尼速度前馈跟踪器（ζ=1.0 零振铃、-40dB/dec 滤除无线抖动、加速度硬护栏）
             int   track_fault_j = -1;
             float max_track_err = 0.0f;
+            float q_des_model[NUM_ARM_JOINTS]  = {};
+            float dq_des_model[NUM_ARM_JOINTS] = {};
+            float dq_act_model[NUM_ARM_JOINTS] = {};
+            float err_model[NUM_ARM_JOINTS]    = {};
+            float max_dq_des = 0.0f;
+
             const float wn = g_preset_active ? 22.0f
                            : (g_mode == BaseMode::TRAJ_PLAY) ? 16.0f
                                                              : 13.5f;
             for (int i = 0; i < NUM_ARM_JOINTS; ++i) {
                 int8_t wk   = ARM_JOINTS[i].is_wrapped ? g_j4_wrap_k : 0;
+                float dir_f = static_cast<float>(ARM_JOINTS[i].direction);
+                float v_old = g_v_smooth_raw[i];
                 float vref  = (g_mode == BaseMode::TRAJ_PLAY) ? g_v_hold_raw[i] : 0.0f;
                 float acc   = wn * wn * (g_q_hold_raw[i] - g_q_smooth_raw[i])
                             + 2.0f * wn * (vref - g_v_smooth_raw[i]);
@@ -783,6 +795,17 @@ void loop() {
                 g_v_smooth_raw[i] = constrain(g_v_smooth_raw[i] + acc * dt, -v_cap, v_cap);
                 g_q_smooth_raw[i] = damiao::clamp_raw_target(static_cast<uint8_t>(i),
                                                              g_q_smooth_raw[i] + g_v_smooth_raw[i] * dt, wk);
+
+                // 严格基于期望轨迹提取平滑期望加速度 (不吃带噪 dq_act，EMA 0.35 抑制无线 50Hz 阶跃毛刺)
+                float acc_eff_model = dir_f * ((g_v_smooth_raw[i] - v_old) / std::max(dt, 1e-4f));
+                g_ddq_des_model[i] += 0.35f * (acc_eff_model - g_ddq_des_model[i]);
+
+                q_des_model[i]  = damiao::raw_to_model(static_cast<uint8_t>(i), g_q_smooth_raw[i], wk);
+                dq_des_model[i] = dir_f * g_v_smooth_raw[i];
+                dq_act_model[i] = dir_f * g_telem[i].vel_raw;
+                err_model[i]    = dir_f * (g_q_smooth_raw[i] - q_raw[i]);
+                if (fabsf(dq_des_model[i]) > max_dq_des) max_dq_des = fabsf(dq_des_model[i]);
+
                 float err = fabsf(g_q_smooth_raw[i] - q_raw[i]);
                 if (err > max_track_err) { max_track_err = err; track_fault_j = i; }
             }
@@ -798,64 +821,73 @@ void loop() {
             }
 
             if (g_mode != BaseMode::SOFT_ESTOP) {
-                float tau_g[NUM_ARM_JOINTS];
-                gravity::compute_gravity_with_payload_model(q_model, payload_kg, tau_g);
                 float ramp_s = (now - g_ramp_start_ms) * 0.001f;
 
-                for (int i = 0; i < NUM_ARM_JOINTS; ++i) {
-                    int8_t wk = ARM_JOINTS[i].is_wrapped ? g_j4_wrap_k : 0;
-                    float imp_kd_sc = std::sqrt(g_imp_scale);  // 等阻尼比缩放：刚度调高绝不震荡、调软绝不发粘
-                    float base_kp = is_imp ? (IMP_KP[i] * g_imp_scale) : ARM_JOINTS[i].track_kp;
-                    float base_kd = is_imp ? std::min(5.0f, IMP_KD[i] * imp_kd_sc) : ARM_JOINTS[i].track_kd;
-                    float kp, kd;
-                    motion::soft_ramp_gains(ramp_s, base_kp, base_kd, kp, kd);
+                if (is_imp) {
+                    // IMP_COMPLIANT 柔顺阻抗模式：精确 M3 重力 (1.0x) + 轻度被动摩擦辅助 + 软限位墙
+                    g_settle_i.step(dt, err_model, dq_des_model, dq_act_model, false, false);
+                    float tau_g[NUM_ARM_JOINTS];
+                    gravity::compute_gravity_with_payload_model(q_model, payload_kg, tau_g);
 
-                    float dir_f     = static_cast<float>(ARM_JOINTS[i].direction);
-                    float err_model = dir_f * (g_q_smooth_raw[i] - q_raw[i]);
+                    for (int i = 0; i < NUM_ARM_JOINTS; ++i) {
+                        int8_t wk = ARM_JOINTS[i].is_wrapped ? g_j4_wrap_k : 0;
+                        float imp_kd_sc = std::sqrt(g_imp_scale);
+                        float base_kp   = IMP_KP[i] * g_imp_scale;
+                        float base_kd   = std::min(5.0f, IMP_KD[i] * imp_kd_sc);
+                        float kp, kd;
+                        motion::soft_ramp_gains(ramp_s, base_kp, base_kd, kp, kd);
 
-                    // 悬停专用带死区积分器：仅刚性悬停生效、运动中冻结（IMP 柔顺模式关闭积分保持纯弹性）
-                    if (!is_imp) {
-                        if (fabsf(g_v_smooth_raw[i]) < 0.04f && fabsf(g_telem[i].vel_raw) < 0.06f) {
-                            if (fabsf(err_model) > TRACK_I_DEADBAND_RAD) {
-                                g_i_err_model[i] = constrain(g_i_err_model[i] + TRACK_KI[i] * err_model * dt,
-                                                             -TRACK_I_CLAMP[i], TRACK_I_CLAMP[i]);
+                        float dir_f     = static_cast<float>(ARM_JOINTS[i].direction);
+                        float tau_g_raw = dir_f * tau_g[i];
+                        float fric_ff   = IMP_FRIC_ASSIST_SCALE * m3::M3_FC0[i] *
+                                          std::tanh(g_telem[i].vel_raw / 0.06f);
+
+                        float wall_raw = 0.0f;
+                        if (!ARM_JOINTS[i].is_continuous) {
+                            float r_lo, r_hi;
+                            damiao::shifted_raw_bounds(static_cast<uint8_t>(i), wk, r_lo, r_hi);
+                            if (q_raw[i] < r_lo + WALL_MARGIN_RAD) {
+                                wall_raw = std::min(WALL_MAX_TORQUE, WALL_STIFFNESS * ((r_lo + WALL_MARGIN_RAD) - q_raw[i]));
+                            } else if (q_raw[i] > r_hi - WALL_MARGIN_RAD) {
+                                wall_raw = std::max(-WALL_MAX_TORQUE, -WALL_STIFFNESS * (q_raw[i] - (r_hi - WALL_MARGIN_RAD)));
                             }
                         }
-                    } else {
-                        g_i_err_model[i] *= 0.90f;
-                    }
 
-                    float tau_g_raw = DEFAULT_GRAV_SCALE * dir_f * tau_g[i];
-                    float fric_ff   = 0.0f;
-                    if (is_imp) {
-                        // 柔顺模式轻度同向动摩擦辅助（<50% 绝不自激）：让手推更轻、松手回弹更顺滑不卡滞
-                        fric_ff = IMP_FRIC_ASSIST_SCALE * ARM_JOINTS[i].friction_nm *
-                                  std::tanh(g_telem[i].vel_raw / 0.06f);
-                    } else {
-                        fric_ff = FRICTION_FF_SCALE * ARM_JOINTS[i].friction_nm *
-                                  std::tanh(g_v_smooth_raw[i] / FRICTION_VEL_KNEE);
-                        if (LOAD_FRIC_MU[i] > 0.0f && (g_v_smooth_raw[i] * tau_g_raw > 0.0f)) {
-                            fric_ff += LOAD_FRIC_MU[i] * fabsf(tau_g_raw) *
-                                       std::tanh(g_v_smooth_raw[i] / LOAD_FRIC_VEL_EPS);
-                        }
+                        float lim = ARM_JOINTS[i].torque_clamp;
+                        float tff_raw = constrain(tau_g_raw + fric_ff + wall_raw, -lim, lim);
+                        damiao::pack_mit_cmd(ARM_JOINTS[i], g_q_smooth_raw[i], 0.0f,
+                                             kp, kd, tff_raw, frame, wk);
+                        send_can_frame(ARM_JOINTS[i].tx_id_mit, frame);
                     }
+                } else {
+                    // HOLD_POS / TRAJ_PLAY：1:1 封板 C3_m3_full 逆动力学前馈 + 补丁1 (J2/J3 SettleMicroIntegrator)
+                    float tau_c3_model[NUM_ARM_JOINTS];
+                    float tau_g_m3[NUM_ARM_JOINTS];
+                    m3::compute_c3_feedforward_model(q_des_model, dq_des_model, g_ddq_des_model,
+                                                     payload_kg, tau_c3_model, tau_g_m3);
 
-                    // 柔顺模式叠加关节软限位虚拟墙，防止被手推撞到机械硬限位
-                    float wall_raw = 0.0f;
-                    if (is_imp && !ARM_JOINTS[i].is_continuous) {
-                        float r_lo, r_hi;
-                        damiao::shifted_raw_bounds(static_cast<uint8_t>(i), wk, r_lo, r_hi);
-                        if (q_raw[i] < r_lo + WALL_MARGIN_RAD) {
-                            wall_raw = std::min(WALL_MAX_TORQUE, WALL_STIFFNESS * ((r_lo + WALL_MARGIN_RAD) - q_raw[i]));
-                        } else if (q_raw[i] > r_hi - WALL_MARGIN_RAD) {
-                            wall_raw = std::max(-WALL_MAX_TORQUE, -WALL_STIFFNESS * (q_raw[i] - (r_hi - WALL_MARGIN_RAD)));
-                        }
+                    // 兼容 Web Studio 自定义 10 参数重力微调（默认与 M3 完全重合，差值为 0）
+                    float tau_g_custom[NUM_ARM_JOINTS];
+                    gravity::compute_gravity_with_payload_model(q_des_model, payload_kg, tau_g_custom);
+
+                    bool in_settle_win  = !g_preset_active && (max_dq_des < 0.03f);
+                    bool contact_active = (fabsf(g_tau_ext[1]) > 2.5f || fabsf(g_tau_ext[2]) > 2.5f);
+                    g_settle_i.step(dt, err_model, dq_des_model, dq_act_model, in_settle_win, contact_active);
+
+                    for (int i = 0; i < NUM_ARM_JOINTS; ++i) {
+                        int8_t wk = ARM_JOINTS[i].is_wrapped ? g_j4_wrap_k : 0;
+                        float kp, kd;
+                        motion::soft_ramp_gains(ramp_s, ARM_JOINTS[i].track_kp, ARM_JOINTS[i].track_kd, kp, kd);
+
+                        float dir_f     = static_cast<float>(ARM_JOINTS[i].direction);
+                        float g_delta   = tau_g_custom[i] - tau_g_m3[i];
+                        float lim       = ARM_JOINTS[i].torque_clamp;
+                        float tff_model = constrain(tau_c3_model[i] + g_delta + g_settle_i.tau_i[i], -lim, lim);
+                        float tff_raw   = dir_f * tff_model;
+                        damiao::pack_mit_cmd(ARM_JOINTS[i], g_q_smooth_raw[i], g_v_smooth_raw[i],
+                                             kp, kd, tff_raw, frame, wk);
+                        send_can_frame(ARM_JOINTS[i].tx_id_mit, frame);
                     }
-
-                    float tff_raw = tau_g_raw + dir_f * g_i_err_model[i] + fric_ff + wall_raw;
-                    damiao::pack_mit_cmd(ARM_JOINTS[i], g_q_smooth_raw[i], is_imp ? 0.0f : g_v_smooth_raw[i],
-                                         kp, kd, tff_raw, frame, wk);
-                    send_can_frame(ARM_JOINTS[i].tx_id_mit, frame);
                 }
 
                 if (g_grip_ctrl.initialized) {

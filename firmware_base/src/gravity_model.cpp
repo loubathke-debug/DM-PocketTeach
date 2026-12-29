@@ -1,5 +1,6 @@
 #include "gravity_model.h"
 #include "damiao_protocol.h"
+#include "m3_dynamics.h"
 #include <algorithm>
 #include <cmath>
 
@@ -86,18 +87,14 @@ constexpr BaseParamMeta GRAV_META[10] = {
     {3, 2}, {4, 1}, {5, 1}, {5, 2}, {5, 3},
 };
 
+// 默认初始化为封板 M3 Frozen 刚体参数的精确 10 维重力基投影（误差 < 1.6e-14 Nm）
 static float g_grav_values[10] = {
-    -0.864101516f,
-    -0.046634271f,
-     0.496457289f,
-     0.071392052f,
-     0.042514684f,
-    -0.003594197f,
-    -0.023550297f,
-     0.002207720f,
-     0.008666136f,
-     0.176302632f,
+    m3::M3_GRAV10_DEFAULT[0], m3::M3_GRAV10_DEFAULT[1], m3::M3_GRAV10_DEFAULT[2],
+    m3::M3_GRAV10_DEFAULT[3], m3::M3_GRAV10_DEFAULT[4], m3::M3_GRAV10_DEFAULT[5],
+    m3::M3_GRAV10_DEFAULT[6], m3::M3_GRAV10_DEFAULT[7], m3::M3_GRAV10_DEFAULT[8],
+    m3::M3_GRAV10_DEFAULT[9],
 };
+static bool g_custom_grav_override = false;
 
 void compute_kin_chain(const float q_model[NUM_ARM_JOINTS],
                        Mat3 R[NUM_ARM_JOINTS],
@@ -125,9 +122,14 @@ void compute_kin_chain(const float q_model[NUM_ARM_JOINTS],
 }  // namespace
 
 void set_gravity_params(const float params[10]) {
+    bool differs = false;
     for (int i = 0; i < 10; ++i) {
-        if (std::isfinite(params[i])) g_grav_values[i] = params[i];
+        if (std::isfinite(params[i])) {
+            g_grav_values[i] = params[i];
+            if (fabsf(params[i] - m3::M3_GRAV10_DEFAULT[i]) > 1e-4f) differs = true;
+        }
     }
+    g_custom_grav_override = differs;
 }
 
 void get_gravity_params(float out_params[10]) {
@@ -136,17 +138,16 @@ void get_gravity_params(float out_params[10]) {
 
 void compute_tcp_position(const float q_model[NUM_ARM_JOINTS],
                           float out_tcp_xyz[3]) {
-    Mat3 R[NUM_ARM_JOINTS];
-    Vec3 p[NUM_ARM_JOINTS], z_axis[NUM_ARM_JOINTS], p_tcp;
-    compute_kin_chain(q_model, R, p, z_axis, p_tcp);
-    out_tcp_xyz[0] = p_tcp.x;
-    out_tcp_xyz[1] = p_tcp.y;
-    out_tcp_xyz[2] = p_tcp.z;
+    m3::compute_tcp_position(q_model, out_tcp_xyz);
 }
 
 void compute_gravity_with_payload_model(const float q_model[NUM_ARM_JOINTS],
                                         float payload_kg,
                                         float out_tau_g_model[NUM_ARM_JOINTS]) {
+    if (!g_custom_grav_override) {
+        m3::compute_gravity_model(q_model, payload_kg, out_tau_g_model);
+        return;
+    }
     Mat3 R[NUM_ARM_JOINTS];
     Vec3 p[NUM_ARM_JOINTS], z_axis[NUM_ARM_JOINTS], p_tcp;
     compute_kin_chain(q_model, R, p, z_axis, p_tcp);
